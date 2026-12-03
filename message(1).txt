@@ -1,1 +1,754 @@
 
+-- Acracy | Delta | Auto Trade para Sea 2 / Sea 3.
+-- Ejecutar dentro de la partida. Selecciona Piratas automaticamente.
+-- Ofrece frutas fisicas por precio del juego y acepta continuamente por TU lado.
+-- AcracyWebhook habilita el envio a Discord de frutas, jugador y servidor.
+-- AcracyTradePartner limita las ofertas y aceptaciones al username indicado.
+local env = type(getgenv) == "function" and getgenv() or _G
+local externalWebhook = type(env.AcracyWebhook) == "string" and env.AcracyWebhook or ""
+local CONFIG = {
+    TweenSpeed = 240,
+    MaxFruits = 4,
+    PreferPartner = true,
+    RemoteTimeout = 12,
+    AcceptInterval = 0.3,
+    Webhook = {
+        Enabled = externalWebhook ~= "",
+        Url = externalWebhook,
+        Timeout = 12,
+        MaxAttempts = 3,
+    },
+    -- Destinos de aproximacion cuando StreamingEnabled oculta las mesas.
+    -- Sea3 procede del archivo suministrado; Sea2 es una aproximacion al Cafe.
+    Sea2Approach = Vector3.new(-385, 73, 297),
+    Sea3Approach = Vector3.new(-12596, 340, -7557),
+    -- Opcional: [ItemId] = puntuacion. Sustituye el precio al ordenar esa fruta.
+    Priority = {},
+}
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local player = Players.LocalPlayer
+assert(player, "Ejecuta este script desde el cliente de Delta.")
+local previous = env.AcracyAutoTrade
+if type(previous) == "table" and type(previous.Stop) == "function" then
+    previous.Stop("Reiniciado")
+end
+
+-- BEGIN PURE HELPERS
+local function sideOf(trade, userId)
+    if type(trade) ~= "table" or type(trade.Trader) ~= "table" then return nil end
+    for side = 1, 2 do
+        if tonumber(trade.Trader[side] or trade.Trader[tostring(side)]) == userId then
+            return side
+        end
+    end
+end
+
+local function offerOf(trade, side)
+    if not side or type(trade.Offer) ~= "table" then return nil end
+    return trade.Offer[side] or trade.Offer[tostring(side)]
+end
+
+local function amountOf(offer, itemId)
+    local total = 0
+    for _, item in pairs(offer and offer.Items or {}) do
+        if tonumber(item.ItemId) == itemId then total = total + (tonumber(item.Amount) or 0) end
+    end
+    return total
+end
+
+local function slotsOf(offer)
+    local total = 0
+    for _, item in pairs(offer and offer.Items or {}) do
+        total = total + (tonumber(item.Amount) or 0)
+    end
+    return total
+end
+
+local function isReady(trade, side)
+    local state = trade and trade.State
+    return state and state.Type == "NotReady" and state.Ready
+        and (state.Ready[side] == true or state.Ready[tostring(side)] == true) or false
+end
+
+local function rankInventory(payload, priceOf, priority)
+    if type(payload) ~= "table" or type(payload.Items) ~= "table" then
+        return nil, "getTradeInventory no devolvio la estructura Items esperada"
+    end
+    local ranked, seen = {}, {}
+    for _, item in pairs(payload.Items) do
+        if type(item) == "table" and
+            (item.Type == "PhysicalMoveset" or item.Type == "SpecialPhysicalFruit") then
+            local id, amount = tonumber(item.ItemId), tonumber(item.Amount)
+            if not id or not amount or amount < 0 or amount % 1 ~= 0 then
+                return nil, "Inventario de frutas con ItemId/Amount incompatible"
+            end
+            if amount > 0 and not seen[id] then
+                seen[id] = true
+                local price, name = priceOf(item)
+                if type(price) ~= "number" or price < 0 then
+                    return nil, "No se pudo determinar el precio de ItemId " .. tostring(id)
+                end
+                ranked[#ranked + 1] = {
+                    Id = id, Amount = amount, Price = price, Type = item.Type,
+                    Score = priority[id] or price, Name = name or tostring(id),
+                }
+            end
+        end
+    end
+    table.sort(ranked, function(a, b)
+        if a.Score == b.Score then return a.Id < b.Id end
+        return a.Score > b.Score
+    end)
+    return ranked
+end
+
+local function nextFruit(ranked, offer, blocked, limit)
+    if slotsOf(offer) >= limit then return nil end
+    for _, fruit in ipairs(ranked) do
+        if not blocked[fruit.Id] and amountOf(offer, fruit.Id) < fruit.Amount then
+            return fruit
+        end
+    end
+end
+
+local function mergeAcknowledged(offer, acknowledged)
+    local merged = {Items = {}}
+    for _, item in pairs(offer and offer.Items or {}) do
+        merged.Items[tostring(item.ItemId)] = item
+    end
+    for id, item in pairs(acknowledged) do
+        if amountOf(merged, tonumber(id)) < item.Amount then merged.Items[tostring(id)] = item end
+    end
+    return merged
+end
+
+local function makeReports(ranked, metadata, joinLinks)
+    local descriptions, current, total = {}, "", 0
+    for _, fruit in ipairs(ranked) do
+        local name = tostring(fruit.Name):gsub("[%c]", " "):gsub("([\\`*_~|>])", "\\%1")
+        local line = name .. " x" .. tostring(fruit.Amount) .. " | $" .. tostring(fruit.Price) .. " c/u"
+        if #current + #line + 1 > 3500 and #current > 0 then
+            descriptions[#descriptions + 1], current = current, ""
+        end
+        current = current .. (#current > 0 and "\n" or "") .. line
+        total = total + fruit.Amount
+    end
+    descriptions[#descriptions + 1] = current ~= "" and current or "Sin frutas almacenadas disponibles para trade."
+    local reports = {}
+    for index, description in ipairs(descriptions) do
+        local fields = {
+            {name = "Jugador", value = metadata.Player, inline = false},
+            {name = "Mar", value = metadata.Sea, inline = true},
+            {name = "Frutas almacenadas", value = tostring(total), inline = true},
+            {name = "PlaceId", value = tostring(metadata.PlaceId), inline = false},
+            {name = "JobId", value = metadata.JobId ~= "" and metadata.JobId or "No disponible", inline = false},
+        }
+        local report = {
+            username = "Auto Trade",
+            allowed_mentions = {parse = {}},
+            embeds = {{
+                title = "Inventario de frutas | Auto Trade",
+                description = description,
+                color = 5793266,
+                fields = fields,
+                footer = {text = "Aviso al ejecutar | Pagina " .. index .. "/" .. #descriptions},
+            }},
+        }
+        if joinLinks then
+            report.content = "Pulsa **Entrar al servidor (app)** para abrir Roblox. "
+                .. "No hace falta copiar los IDs. Si Discord no abre Roblox, abre el enlace en el navegador externo.\n"
+                .. "[Entrar al servidor](" .. joinLinks.App .. ")"
+            report.components = {{type = 1, components = {{
+                type = 2, style = 5, label = "Entrar al servidor (app)", url = joinLinks.App,
+            }, {
+                type = 2, style = 5, label = "Abrir Roblox (web)", url = joinLinks.Web,
+            }}}}
+        end
+        reports[#reports + 1] = report
+    end
+    return reports
+end
+-- END PURE HELPERS
+
+local running, epoch = true, 0
+local connections = {}
+local trade, active, countdown = nil, false, false
+local inventory, inventoryAt, blocked = nil, 0, {}
+local offerComplete = false
+local acknowledged = {}
+local acceptInFlight
+local lastAccept, reseatAt, mustReseat = -math.huge, 0, false
+local motionCleanup, movingTween
+local controller = {Running = true, Status = "Iniciando"}
+env.AcracyAutoTrade = controller
+
+local function status(text)
+    if controller.Status == text then return end
+    controller.Status = text
+end
+
+local function cancelMotion()
+    if movingTween then movingTween:Cancel(); movingTween = nil end
+    if motionCleanup then local cleanup = motionCleanup; motionCleanup = nil; cleanup() end
+end
+
+controller.Stop = function(reason)
+    if not running then return end
+    running, controller.Running = false, false
+    epoch = epoch + 1
+    cancelMotion()
+    for _, connection in ipairs(connections) do connection:Disconnect() end
+    status(reason or "Detenido")
+end
+
+local function connect(signal, callback)
+    local connection = signal:Connect(callback)
+    connections[#connections + 1] = connection
+    return connection
+end
+
+local function waitUntil(predicate, timeout)
+    local deadline = os.clock() + timeout
+    repeat
+        if not running then return false end
+        if predicate() then return true end
+        task.wait(0.05)
+    until os.clock() >= deadline
+    return false
+end
+
+-- Cada llamada termina o detiene el bucle; no se acumulan reintentos pendientes.
+local function boundedCall(label, callback)
+    local done, result = false, nil
+    task.spawn(function()
+        result = table.pack(pcall(callback))
+        done = true
+    end)
+    if not waitUntil(function() return done end, CONFIG.RemoteTimeout) then
+        if running then controller.Stop("Sin respuesta: " .. label .. ". Ejecuta de nuevo para reintentar.") end
+        return false
+    end
+    if not result[1] then
+        controller.Stop("Error en " .. label .. ": " .. tostring(result[2]))
+        return false
+    end
+    return true, table.unpack(result, 2, result.n)
+end
+
+local function characterParts()
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if humanoid and root and humanoid.Health > 0 then return character, humanoid, root end
+end
+
+local function isTradeSeat(seat)
+    if not seat or not seat:IsA("Seat") then return false end
+    local parent = seat.Parent
+    while parent and parent ~= workspace do
+        if string.lower(parent.Name) == "tradetable" then return true end
+        parent = parent.Parent
+    end
+    return false
+end
+
+local function chooseSeat(root, humanoid)
+    local map = workspace:FindFirstChild("Map") or workspace
+    local best, bestScore
+    for _, object in ipairs(map:GetDescendants()) do
+        if isTradeSeat(object) and not object.Disabled
+            and (object.Occupant == nil or object.Occupant == humanoid) then
+            local score = (object.Position - root.Position).Magnitude
+            if CONFIG.PreferPartner and object.Parent then
+                for _, other in ipairs(object.Parent:GetDescendants()) do
+                    if other ~= object and other:IsA("Seat") and other.Occupant
+                        and other.Occupant ~= humanoid then score = score - 100000; break end
+                end
+            end
+            if not bestScore or score < bestScore then best, bestScore = object, score end
+        end
+    end
+    return best
+end
+
+local function moveTo(destination, seat)
+    local character, humanoid, root = characterParts()
+    if not root or active then return false end
+    if (root.Position - destination.Position).Magnitude <= 2 then return true end
+    cancelMotion()
+    local collisions, oldAutoRotate = {}, humanoid.AutoRotate
+    humanoid.AutoRotate = false
+    local attachment = Instance.new("Attachment")
+    attachment.Name = "AcracyTradeAttachment"
+    attachment.Parent = root
+    local velocity = Instance.new("LinearVelocity")
+    velocity.Name = "AcracyTradeVelocity"
+    velocity.Attachment0 = attachment
+    velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+    velocity.VectorVelocity = Vector3.zero
+    velocity.ForceLimitsEnabled = false
+    velocity.Parent = root
+    local heartbeat
+    heartbeat = RunService.Stepped:Connect(function()
+        for _, part in ipairs(character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                if collisions[part] == nil then collisions[part] = part.CanCollide end
+                part.CanCollide = false
+            end
+        end
+    end)
+    motionCleanup = function()
+        heartbeat:Disconnect()
+        velocity:Destroy(); attachment:Destroy()
+        for part, canCollide in pairs(collisions) do
+            if part.Parent then part.CanCollide = canCollide end
+        end
+        if humanoid.Parent then humanoid.AutoRotate = oldAutoRotate end
+        if root.Parent then root.AssemblyLinearVelocity = Vector3.zero end
+    end
+    local duration = math.max(0.15, (root.Position - destination.Position).Magnitude / CONFIG.TweenSpeed)
+    local tween = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = destination})
+    movingTween = tween
+    tween:Play()
+    local deadline = os.clock() + duration + 3
+    while running and tween.PlaybackState == Enum.PlaybackState.Playing do
+        if player.Character ~= character or humanoid.Health <= 0 or not root.Parent or active
+            or os.clock() > deadline or humanoid.SeatPart
+            or (seat and (not seat.Parent or (seat.Occupant and seat.Occupant ~= humanoid))) then break end
+        task.wait(0.08)
+    end
+    local arrived = running and player.Character == character and root.Parent
+        and (root.Position - destination.Position).Magnitude <= 8
+    cancelMotion()
+    return arrived
+end
+
+local function resetTrade()
+    epoch = epoch + 1
+    trade, active, countdown = nil, false, false
+    inventory, inventoryAt, blocked = nil, 0, {}
+    offerComplete = false
+    acknowledged = {}
+    lastAccept = -math.huge
+end
+
+local function boot()
+    local playerGui = player:WaitForChild("PlayerGui", 20)
+    assert(playerGui, "PlayerGui no esta disponible")
+    if not running then return end
+
+    local remotes = ReplicatedStorage:WaitForChild("Remotes", 20)
+    assert(remotes, "No existe ReplicatedStorage.Remotes")
+    local comm = remotes:WaitForChild("CommF_", 15)
+    local tradeFunction = remotes:WaitForChild("TradeFunction", 15)
+    local tradeEvent = remotes:WaitForChild("TradeEvent", 15)
+    assert(comm and comm:IsA("RemoteFunction"), "Falta CommF_")
+    assert(tradeFunction and tradeFunction:IsA("RemoteFunction"), "Falta TradeFunction")
+    assert(tradeEvent and tradeEvent:IsA("RemoteEvent"), "Falta TradeEvent")
+    if not running then return end
+
+    if not player.Team or player.Team.Name ~= "Pirates" then
+        status("Esperando datos para entrar en Piratas...")
+        if not waitUntil(function() return player:FindFirstChild("DataLoaded") ~= nil end, 40) then
+            if running then controller.Stop("Los datos no terminaron de cargar. Ejecuta de nuevo.") end
+            return
+        end
+        for attempt = 1, 5 do
+            if not running then return end
+            if player.Team and player.Team.Name == "Pirates" then break end
+            status("Entrando automaticamente en Piratas...")
+            -- Es el comando usado por TeamSelect en el archivo suministrado.
+            local ok = boundedCall("seleccionar Piratas", function()
+                return comm:InvokeServer("SetTeam2", "Pirates")
+            end)
+            if not ok then return end
+            if waitUntil(function() return player.Team and player.Team.Name == "Pirates" end, 5) then break end
+        end
+        if not running then return end
+        if not player.Team or player.Team.Name ~= "Pirates" then
+            controller.Stop("El servidor no confirmo el equipo Piratas. Ejecuta de nuevo.")
+            return
+        end
+        status("Piratas seleccionado. Esperando personaje...")
+        if not waitUntil(function() return characterParts() ~= nil end, 25) then
+            if running then controller.Stop("El personaje no aparecio despues de elegir Piratas.") end
+            return
+        end
+    end
+
+    local itemConfig
+    local itemModule = ReplicatedStorage:FindFirstChild("ItemConfig")
+    if itemModule then
+        local ok, module = boundedCall("ItemConfig", function() return require(itemModule) end)
+        if not ok then return end
+        itemConfig = module
+    end
+    local function priceOf(item)
+        local price, name = tonumber(item.Price), tostring(item.ItemId)
+        if itemConfig then
+            local ok, config = pcall(function() return itemConfig.match(item.ItemId):unwrap() end)
+            if ok and config then
+                name = config.Display and (config.Display.Title or config.Display.Name) or name
+                price = price or (config.Quality and tonumber(config.Quality.MoneyPrice))
+            end
+        end
+        return price, name
+    end
+
+    local sea
+    local util = ReplicatedStorage:FindFirstChild("Util")
+    local realm = util and util:FindFirstChild("Realm")
+    local generated = realm and realm:FindFirstChild("GeneratedTypes")
+    if generated then
+        local ok, data = boundedCall("Realm.GeneratedTypes", function() return require(generated) end)
+        if not ok then return end
+        local name = type(data) == "table" and data.CURRENT_REALM or ""
+        if string.find(name, "Sea3", 1, true) then sea = 3
+        elseif string.find(name, "Sea2", 1, true) then sea = 2
+        elseif string.find(name, "Sea1", 1, true) then
+            controller.Stop("El trade necesita Sea 2 o Sea 3"); return
+        end
+    end
+    if not sea then
+        local map = workspace:FindFirstChild("Map")
+        if map and map:FindFirstChild("Turtle") then sea = 3
+        elseif map and (map:FindFirstChild("Dressrosa") or map:FindFirstChild("Cafe", true)) then sea = 2 end
+    end
+
+    connect(tradeEvent.OnClientEvent, function(event, payload)
+        if not running then return end
+        if event == "start" then
+            resetTrade(); active = true; mustReseat = false
+        elseif event == "leave" then
+            resetTrade(); mustReseat = true
+        elseif event == "update_state" and sideOf(payload, player.UserId) then
+            if trade and (trade.Trader[1] ~= payload.Trader[1] or trade.Trader[2] ~= payload.Trader[2]) then
+                resetTrade()
+            end
+            trade, active = payload, true
+            countdown = payload.State and (payload.State.Type == "Countdown" or payload.State.Type == "Processing") or false
+        elseif event == "countdown_start" and active then countdown = true
+        elseif event == "countdown_cancel" then countdown = false end
+    end)
+    connect(player.CharacterAdded, function()
+        cancelMotion(); resetTrade(); mustReseat = false
+    end)
+
+    local function rpc(remote, ...)
+        local args = table.pack(...)
+        if not running then return false end
+        return boundedCall(tostring(args[1]), function()
+            return remote:InvokeServer(table.unpack(args, 1, args.n))
+        end)
+    end
+
+    local function partnerAllowed(side)
+        local configured = env.AcracyTradePartner
+        -- nil conserva la compatibilidad con la version sin filtro.
+        -- Una cadena vacia o un valor invalido bloquea las aceptaciones.
+        if configured == nil then return true end
+        if type(configured) ~= "string" then return false end
+        local wanted = configured:match("^%s*@?([%w_]+)%s*$")
+        if not wanted then return false end
+        local otherSide = side == 1 and 2 or 1
+        local traders = trade and trade.Trader
+        local userId = traders and tonumber(traders[otherSide] or traders[tostring(otherSide)])
+        local partner = userId and Players:GetPlayerByUserId(userId)
+        return partner ~= nil and string.lower(partner.Name) == string.lower(wanted)
+    end
+
+    local function webhookStatus(text)
+        controller.WebhookStatus = text
+    end
+
+    local function sendStartupReport()
+        if not CONFIG.Webhook.Enabled then
+            controller.WebhookStatus = "Desactivado"
+            return
+        end
+        webhookStatus("Se enviaran a Discord las frutas para trade, jugador y servidor actual.")
+        local httpRequest
+        local candidates = table.pack(env.request, request, env.http_request, http_request,
+            type(env.syn) == "table" and env.syn.request,
+            type(syn) == "table" and syn.request,
+            type(env.fluxus) == "table" and env.fluxus.request,
+            type(fluxus) == "table" and fluxus.request)
+        for index = 1, candidates.n do
+            if type(candidates[index]) == "function" then httpRequest = candidates[index]; break end
+        end
+        if not httpRequest then webhookStatus("Delta no ofrece una funcion HTTP compatible."); return end
+        local url = CONFIG.Webhook.Url
+        if type(url) ~= "string" or not url:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+$") then
+            webhookStatus("La direccion del webhook no tiene el formato esperado."); return
+        end
+        local http = game:GetService("HttpService")
+        -- El aviso es independiente del trade: sus errores no detienen el bucle.
+        -- Un timeout de envio no se reintenta para evitar mensajes duplicados.
+        local function reportCall(callback)
+            local done, result = false, nil
+            task.spawn(function() result = table.pack(pcall(callback)); done = true end)
+            if not waitUntil(function() return done end, CONFIG.Webhook.Timeout) then return false end
+            if not result[1] then return false end
+            return true, result[2]
+        end
+        if not waitUntil(function() return player:FindFirstChild("DataLoaded") ~= nil end, 40) then
+            if running then webhookStatus("Los datos aun no estan disponibles; aviso no enviado.") end
+            return
+        end
+        local ok, payload = reportCall(function() return comm:InvokeServer("getTradeInventory") end)
+        if not ok then
+            if running then webhookStatus("Sin respuesta al consultar el inventario; el trade continua.") end
+            return
+        end
+        local ranked = rankInventory(payload, priceOf, CONFIG.Priority)
+        if not ranked then webhookStatus("No se pudo leer el inventario para el aviso."); return end
+        local placeId, jobId = game.PlaceId, tostring(game.JobId or "")
+        local joinLinks
+        if jobId ~= "" then
+            local parameters = "placeId=" .. tostring(placeId) .. "&gameInstanceId=" .. http:UrlEncode(jobId)
+            local direct = "roblox://experiences/start?" .. parameters
+            local web = "https://www.roblox.com/games/start?" .. parameters
+            local encodedDirect = http:UrlEncode(direct)
+            -- UDL requiere deep_link_value en Android; af_dp mantiene el fallback.
+            joinLinks = {
+                App = "https://ro.blox.com/Ebh5?af_force_deeplink=true&af_dp=" .. encodedDirect
+                    .. "&deep_link_value=" .. encodedDirect .. "&af_web_dp=" .. http:UrlEncode(web),
+                Web = web,
+            }
+        end
+        local reports = makeReports(ranked, {
+            Player = tostring(player.DisplayName or player.Name) .. " (@" .. tostring(player.Name)
+                .. ") | ID " .. tostring(player.UserId),
+            Sea = sea and "Sea " .. sea or "No identificado",
+            PlaceId = placeId, JobId = jobId,
+        }, joinLinks)
+        local executeUrl = url .. "?wait=true&with_components=true"
+        for _, report in ipairs(reports) do
+            if not running then return end
+            local sent = false
+            for attempt = 1, CONFIG.Webhook.MaxAttempts do
+                if not running then return end
+                local responded, response = reportCall(function()
+                    return httpRequest({
+                        Url = executeUrl, Method = "POST",
+                        Headers = {["Content-Type"] = "application/json"},
+                        Body = http:JSONEncode(report),
+                    })
+                end)
+                if not running then return end
+                if not responded or type(response) ~= "table" then
+                    webhookStatus("No se confirmo el envio; el trade continua."); return
+                end
+                local code = tonumber(response.StatusCode or response.Status)
+                if code and code >= 200 and code < 300 then sent = true; break end
+                if code == 429 and attempt < CONFIG.Webhook.MaxAttempts then
+                    local decoded, data = pcall(function() return http:JSONDecode(response.Body or "") end)
+                    local delay = decoded and type(data) == "table" and tonumber(data.retry_after) or 3
+                    task.wait(math.min(30, math.max(1, delay or 3)))
+                else
+                    webhookStatus("Discord rechazo el aviso (HTTP " .. tostring(code or "desconocido") .. ").")
+                    return
+                end
+            end
+            if not sent then webhookStatus("No se pudo enviar el aviso; el trade continua."); return end
+        end
+        webhookStatus("Inventario y servidor enviados a Discord.")
+    end
+
+    task.spawn(function()
+        local ok = pcall(sendStartupReport)
+        if not ok and running then webhookStatus("Error preparando el aviso; el trade continua.") end
+    end)
+
+    local function acceptCurrent(session, side)
+        if not running or not active or epoch ~= session then return end
+        if not partnerAllowed(side) then
+            controller.AcceptStatus = "Esperando al usuario configurado"
+            return
+        end
+        local offer = mergeAcknowledged(offerOf(trade, side), acknowledged)
+        if slotsOf(offer) == 0 then return end
+        if acceptInFlight then return end
+        if os.clock() - lastAccept + 0.000001 < CONFIG.AcceptInterval then return end
+        lastAccept = os.clock()
+        status("Aceptando continuamente | " .. tostring(slotsOf(offer)) .. " frutas")
+        local flight = {}
+        acceptInFlight = flight
+        task.spawn(function()
+            if running and active and epoch == session and partnerAllowed(side) then
+                controller.AcceptStatus = "Enviando aceptacion"
+                local ok = pcall(function() tradeFunction:InvokeServer("accept") end)
+                if running and active and epoch == session then
+                    controller.AcceptStatus = ok and "Aceptacion enviada" or "Reintentando aceptacion"
+                end
+            end
+            if acceptInFlight == flight then acceptInFlight = nil end
+        end)
+    end
+
+    local function workTrade()
+        local session = epoch
+        local _, humanoid = characterParts()
+        local side = trade and sideOf(trade, player.UserId)
+        if not humanoid or not isTradeSeat(humanoid.SeatPart) then
+            status("Volviendo a sentarse...")
+            return
+        end
+        if not side then status("Esperando estado del intercambio..."); return end
+        if not partnerAllowed(side) then
+            status("Esperando al usuario de AcracyTradePartner")
+            return
+        end
+        local offer = offerOf(trade, side)
+        if not offer or type(offer.Items) ~= "table" then
+            controller.Stop("Estructura Offer incompatible; no se enviara aceptacion"); return
+        end
+        for _, item in pairs(offer.Items) do
+            if item.Type ~= "PhysicalMoveset" and item.Type ~= "SpecialPhysicalFruit" then
+                controller.Stop("La oferta contiene objetos que no son frutas fisicas"); return
+            end
+        end
+        offer = mergeAcknowledged(offer, acknowledged)
+        -- Una oferta ya colocada sigue aceptandose, incluso si Ready es true
+        -- o ha empezado la cuenta atras, hasta recibir leave o detener el script.
+        if offerComplete and slotsOf(offer) > 0 then
+            acceptCurrent(session, side)
+            return
+        end
+        offerComplete = false
+        if countdown then status("Intercambio en cuenta atras..."); return end
+        if not trade.State or trade.State.Type ~= "NotReady" then
+            status("Esperando al servidor..."); return
+        end
+        if isReady(trade, side) then
+            if slotsOf(offer) > 0 then offerComplete = true; acceptCurrent(session, side) end
+            return
+        end
+        if not inventory or os.clock() - inventoryAt > 6 then
+            local ok, payload = rpc(comm, "getTradeInventory")
+            if not ok or epoch ~= session or not active then return end
+            local ranked, err = rankInventory(payload, priceOf, CONFIG.Priority)
+            if not ranked then controller.Stop(err); return end
+            inventory, inventoryAt = ranked, os.clock()
+        end
+        -- Releer: un update_state puede llegar durante InvokeServer.
+        if epoch ~= session or not active or countdown or isReady(trade, side) or not partnerAllowed(side) then return end
+        offer = mergeAcknowledged(offerOf(trade, side), acknowledged)
+        local fruit = nextFruit(inventory, offer, blocked, CONFIG.MaxFruits)
+        if fruit then
+            local before = amountOf(offer, fruit.Id)
+            status("Ofreciendo " .. fruit.Name .. " | " .. tostring(slotsOf(offer) + 1) .. "/4")
+            local ok, accepted = rpc(tradeFunction, "addItem", fruit.Id, 1)
+            if not ok or epoch ~= session or not active then return end
+            if accepted then
+                -- addItem ya confirmo la operacion. No esperar otro evento:
+                -- puede llegar tarde o no repetirse y bloquear la aceptacion.
+                -- Se guarda la cantidad acumulada para no duplicar adiciones.
+                acknowledged[tostring(fruit.Id)] = {
+                    ItemId = fruit.Id, Amount = before + 1,
+                    Type = fruit.Type, Price = fruit.Price,
+                }
+            else
+                blocked[fruit.Id] = true
+                status("Fruta rechazada por el servidor; probando la siguiente")
+            end
+            if running and epoch == session and active
+                and humanoid.Health > 0 and isTradeSeat(humanoid.SeatPart) then
+                offer = mergeAcknowledged(offerOf(trade, side), acknowledged)
+                if slotsOf(offer) > 0 and not nextFruit(inventory, offer, blocked, CONFIG.MaxFruits) then
+                    offerComplete = true
+                    acceptCurrent(session, side)
+                end
+            end
+            return
+        end
+        if slotsOf(offer) == 0 then status("Sin frutas disponibles para este intercambio"); return end
+        offerComplete = true
+        acceptCurrent(session, side)
+    end
+
+    local lastScan, cachedSeat, approachAt, staleAt = 0, nil, -math.huge, nil
+    while running do
+        local _, humanoid, root = characterParts()
+        if not humanoid then
+            status("Esperando personaje...")
+        elseif mustReseat or (active and not isTradeSeat(humanoid.SeatPart)) then
+            -- Cerrar la sesion antigua antes de volver a una silla.
+            if active then
+                local ok = rpc(tradeFunction, "cancel")
+                if not ok then break end
+            end
+            resetTrade(); mustReseat = false
+            humanoid.Sit = false
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+            reseatAt = os.clock() + 3.2
+            cachedSeat = nil
+            status("Reintentando asiento...")
+        elseif active then
+            workTrade()
+        elseif humanoid.SeatPart and not isTradeSeat(humanoid.SeatPart) then
+            humanoid.Sit = false
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+            status("Saliendo del asiento para ir a trade...")
+        elseif os.clock() < reseatAt then
+            status("Esperando que la silla vuelva a estar disponible...")
+        elseif isTradeSeat(humanoid.SeatPart) then
+            status("Sentado. Esperando otro jugador...")
+            -- Si se ejecuto dentro de un trade abierto, reiniciarlo para recibir
+            -- su snapshot; nunca deducir una oferta a partir de los botones.
+            local main = playerGui:FindFirstChild("Main")
+            local guiTrade = main and main:FindFirstChild("Trade")
+            if guiTrade and guiTrade.Visible then
+                staleAt = staleAt or os.clock()
+                if os.clock() - staleAt > 3 then
+                    local ok = rpc(tradeFunction, "cancel")
+                    if ok then mustReseat = true end
+                    staleAt = nil
+                end
+            else staleAt = nil end
+        else
+            staleAt = nil
+            if os.clock() - lastScan >= 1.5 or not cachedSeat or not cachedSeat.Parent
+                or cachedSeat.Occupant then
+                cachedSeat, lastScan = chooseSeat(root, humanoid), os.clock()
+            end
+            if cachedSeat then
+                local seat = cachedSeat
+                status("Tween a la silla de trade" .. (sea and " | Sea " .. sea or ""))
+                if moveTo(seat.CFrame + Vector3.new(0, 3, 0), seat) and running then
+                    task.wait(0.25)
+                    if seat.Parent and humanoid.Health > 0 and player.Character == humanoid.Parent
+                        and (seat.Occupant == nil or seat.Occupant == humanoid)
+                        and (root.Position - seat.Position).Magnitude < 9 then
+                        pcall(function() seat:Sit(humanoid) end)
+                        waitUntil(function() return humanoid.SeatPart == seat or active end, 1.5)
+                    end
+                end
+            elseif sea and os.clock() - approachAt > 12 then
+                approachAt = os.clock()
+                status("Acercandose a la zona de trade para cargar las mesas...")
+                local destination = sea == 3 and CONFIG.Sea3Approach or CONFIG.Sea2Approach
+                moveTo(CFrame.new(destination))
+                if running then
+                    boundedCall("cargar mesas", function() player:RequestStreamAroundAsync(destination, 4) end)
+                end
+            else
+                status("Buscando una TradeTable libre" .. (sea and " en Sea " .. sea or "") .. "...")
+            end
+        end
+        local delay = 0.3
+        if active and offerComplete then
+            delay = math.max(0.03, CONFIG.AcceptInterval - (os.clock() - lastAccept))
+        end
+        task.wait(delay)
+    end
+end
+
+task.spawn(function()
+    local ok, err = xpcall(boot, debug.traceback)
+    if not ok then controller.Stop("Error: " .. tostring(err)) end
+end)

@@ -1,4 +1,3 @@
-
 -- Acracy | Delta | Auto Trade para Sea 2 / Sea 3.
 -- Ejecutar dentro de la partida. Selecciona Piratas automaticamente.
 -- Ofrece frutas fisicas por precio del juego y acepta continuamente por TU lado.
